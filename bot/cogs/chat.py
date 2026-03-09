@@ -6,8 +6,8 @@ import re
 import discord
 from discord.ext import commands
 
+from bot.config import ALLOWED_CHANNEL_IDS, ALLOWED_ROLES
 from bot.services.message_handler import stream_to_discord
-from bot.services.thread_context import build_messages
 
 log = logging.getLogger(__name__)
 
@@ -17,69 +17,79 @@ class Chat(commands.Cog):
         self.bot = bot
 
     def _is_mentioned(self, message: discord.Message) -> bool:
-        """Check if the bot was @mentioned in the message."""
         return self.bot.user in message.mentions
 
     def _strip_mention(self, text: str) -> str:
-        """Remove the bot's @mention from the message text."""
         return re.sub(r"<@!?\d+>\s*", "", text).strip()
 
     def _is_bot_thread(self, thread: discord.Thread) -> bool:
-        """Check if the bot is a participant in this thread."""
         return thread.me is not None
+
+    def _is_allowed(self, message: discord.Message) -> bool:
+        """Check if the user/channel is allowed to use the bot."""
+        # Check channel restriction
+        if ALLOWED_CHANNEL_IDS:
+            channel_id = (
+                message.channel.parent_id
+                if isinstance(message.channel, discord.Thread)
+                else message.channel.id
+            )
+            if channel_id not in ALLOWED_CHANNEL_IDS:
+                return False
+
+        # Check role restriction
+        if ALLOWED_ROLES and isinstance(message.author, discord.Member):
+            user_roles = {role.name for role in message.author.roles}
+            if not user_roles & ALLOWED_ROLES:
+                return False
+
+        return True
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        # Ignore messages from bots (including self)
         if message.author.bot:
             return
 
         is_dm = isinstance(message.channel, discord.DMChannel)
         is_mention = self._is_mentioned(message)
         is_thread_reply = (
-            isinstance(message.channel, discord.Thread) and self._is_bot_thread(message.channel)
+            isinstance(message.channel, discord.Thread)
+            and self._is_bot_thread(message.channel)
         )
 
         if not (is_dm or is_mention or is_thread_reply):
             return
 
-        # Determine the channel to respond in
+        if not is_dm and not self._is_allowed(message):
+            return
+
+        # Extract the prompt text
+        if is_mention:
+            prompt = self._strip_mention(message.content)
+        else:
+            prompt = message.content
+
+        if not prompt:
+            return
+
+        # Determine where to respond
         if is_dm:
             channel = message.channel
-            text = message.content
         elif is_mention and not isinstance(message.channel, discord.Thread):
-            # Create or use a thread for channel mentions
-            text = self._strip_mention(message.content)
-            thread_name = text[:100] if text else "Claude"
+            thread_name = prompt[:100] if prompt else "Claude"
             channel = await message.create_thread(name=thread_name)
-        elif is_mention and isinstance(message.channel, discord.Thread):
-            channel = message.channel
-            text = self._strip_mention(message.content)
         else:
-            # Thread reply
             channel = message.channel
-            text = message.content
-
-        if not text and not message.attachments:
-            return
 
         log.info(
-            "Responding to %s in %s",
+            "Request from %s: %s",
             message.author.display_name,
-            getattr(channel, "name", "DM"),
+            prompt[:100],
         )
 
-        # Build conversation context
-        try:
-            claude_messages = await build_messages(channel, self.bot.user.id, message)
-        except Exception:
-            log.exception("Failed to build thread context")
-            await channel.send("Sorry, I had trouble reading the conversation history.")
-            return
-
-        # Stream response
+        # Stream Claude Code's response
         async with channel.typing():
-            text_stream = self.bot.claude.stream_response(claude_messages)
+            text_stream = self.bot.claude.stream_response(prompt)
             reference = message if is_dm else None
             await stream_to_discord(channel, text_stream, reference=reference)
 
